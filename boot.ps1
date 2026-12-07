@@ -51,7 +51,7 @@ function Test-PortBusy($port) {
 # Сайт реально отвечает? Вызывать только для заведомо занятых портов.
 function Test-SiteUp($port) {
     try {
-        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 5
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 3
         return ($r.StatusCode -eq 200 -and $r.RawContentLength -gt 0)
     } catch { return $false }
 }
