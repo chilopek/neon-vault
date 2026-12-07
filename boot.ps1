@@ -158,6 +158,13 @@ try {
             if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
             New-Item -ItemType Directory -Path $dest -Force | Out-Null
             Copy-Item (Join-Path $src '*') $dest -Recurse -Force
+            # Ставим текущее время: иначе в проводнике папка выглядит
+            # "старой" (у файлов сохраняется время из архива), и кажется,
+            # что ничего не скачалось.
+            $now = Get-Date
+            Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue |
+                ForEach-Object { try { $_.LastWriteTime = $now } catch { } }
+            try { (Get-Item $dest).LastWriteTime = $now } catch { }
             $ok = $true
             Write-Log "sources downloaded to $dest"
         }
