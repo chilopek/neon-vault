@@ -63,11 +63,13 @@ try {
             $bytes = [byte[]]@()
             $contentType = 'text/plain; charset=utf-8'
 
-            if (($method -ne 'GET' -and $method -ne 'HEAD') -or -not $allowedFiles.ContainsKey($path)) {
+            $file = $null
+            if ($allowedFiles.ContainsKey($path)) { $file = Join-Path $siteRoot $allowedFiles[$path] }
+
+            if (($method -ne 'GET' -and $method -ne 'HEAD') -or -not $file -or -not (Test-Path -LiteralPath $file)) {
                 $status = '404 Not Found'
                 $bytes = [System.Text.Encoding]::UTF8.GetBytes('Not found')
             } else {
-                $file = Join-Path $siteRoot $allowedFiles[$path]
                 $bytes = [System.IO.File]::ReadAllBytes($file)
                 $contentType = $contentTypes[[System.IO.Path]::GetExtension($file)]
             }
@@ -79,6 +81,9 @@ try {
             $stream.Flush()
         } catch [System.IO.IOException] {
             # A browser can disconnect before the response finishes.
+        } catch {
+            # Любая неожиданная ошибка (например, файл удалили на ходу)
+            # не должна убивать сервер - просто пропускаем запрос.
         } finally {
             if ($client) { $client.Close() }
         }
