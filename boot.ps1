@@ -19,6 +19,14 @@ $zip     = Join-Path $env:TEMP 'neonvault.zip'
 $index   = Join-Path $dest 'index.html'
 $lock    = Join-Path $env:TEMP 'neonvault.lock'
 
+# Защита от двойного запуска: плата вводит команду дважды
+# (вторая попытка идёт после смены раскладки). Повтор молча выходит.
+if (Test-Path $lock) {
+    $age = ((Get-Date) - (Get-Item $lock).LastWriteTime).TotalSeconds
+    if ($age -lt 90) { return }
+}
+Set-Content -Path $lock -Value (Get-Date -Format 'o') -Encoding ASCII
+
 # Сайт уже запущен (порт 8765 занят) - открываем браузер и выходим.
 # Проверка через bind: это мгновенно, в отличие от connect к закрытым портам.
 $busy = $false
@@ -31,14 +39,6 @@ if ($busy) {
     Start-Process 'http://127.0.0.1:8765/'
     return
 }
-
-# Защита от двойного запуска: плата вводит команду дважды
-# (вторая попытка идёт после смены раскладки). Повтор молча выходит.
-if (Test-Path $lock) {
-    $age = ((Get-Date) - (Get-Item $lock).LastWriteTime).TotalSeconds
-    if ($age -lt 90) { return }
-}
-Set-Content -Path $lock -Value (Get-Date -Format 'o') -Encoding ASCII
 
 # Скачиваем/обновляем исходники с GitHub.
 $ok = $false
