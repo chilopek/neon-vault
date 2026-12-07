@@ -1,7 +1,14 @@
-# NEON VAULT — локальный запуск по горячей клавише Ctrl+Alt+F9.
-# 1) если сайт уже запущен — просто открывает браузер;
-# 2) если нет — пробует обновить исходники с GitHub;
-# 3) если GitHub недоступен — запускает копию из Downloads.
+# NEON VAULT - запуск сайта на чистом ПК.
+#
+# Скрипт вызывается платой Digispark: она "печатает" в окно "Выполнить"
+# короткую команду PowerShell, которая скачивает этот файл и запускает его.
+# Сама плата ничего не хранит и ничего не устанавливает.
+#
+# Что делает скрипт:
+#   1) если сайт уже работает - открывает браузер и выходит;
+#   2) не даёт запуститься дважды (плата делает две попытки ввода);
+#   3) скачивает исходники с GitHub в Downloads\NEON-VAULT;
+#   4) поднимает локальный сервер и открывает страницу в браузере.
 
 $ErrorActionPreference = 'Stop'
 
@@ -10,6 +17,7 @@ $dest    = Join-Path $env:USERPROFILE 'Downloads\NEON-VAULT'
 $work    = Join-Path $env:TEMP 'neonvault_setup'
 $zip     = Join-Path $env:TEMP 'neonvault.zip'
 $index   = Join-Path $dest 'index.html'
+$lock    = Join-Path $env:TEMP 'neonvault.lock'
 
 function Test-Port([int]$port) {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -18,7 +26,7 @@ function Test-Port([int]$port) {
     finally { $c.Dispose() }
 }
 
-# Уже запущено — открываем браузер и выходим.
+# Сайт уже запущен - открываем браузер и выходим.
 foreach ($p in 8765..8784) {
     if (Test-Port $p) {
         Start-Process "http://127.0.0.1:$p/"
@@ -26,7 +34,15 @@ foreach ($p in 8765..8784) {
     }
 }
 
-# Пробуем скачать/обновить исходники.
+# Защита от двойного запуска: плата вводит команду дважды
+# (вторая попытка идёт после смены раскладки). Повтор молча выходит.
+if (Test-Path $lock) {
+    $age = ((Get-Date) - (Get-Item $lock).LastWriteTime).TotalSeconds
+    if ($age -lt 90) { return }
+}
+Set-Content -Path $lock -Value (Get-Date -Format 'o') -Encoding ASCII
+
+# Скачиваем/обновляем исходники с GitHub.
 $ok = $false
 try {
     Remove-Item $work, $zip -Recurse -Force -ErrorAction SilentlyContinue
@@ -43,7 +59,8 @@ try {
     }
 } catch { }
 
-# Нет ни скачанного, ни локального — молча выходим.
+# Нет ни скачанного, ни локального - выходим.
 if (-not $ok -and -not (Test-Path $index)) { return }
 
-Start-Process -FilePath (Join-Path $dest 'start.bat') -WorkingDirectory $dest
+# Поднимаем сервер (он сам откроет браузер).
+Start-Process -FilePath (Join-Path $dest 'start.bat') -WorkingDirectory $dest -WindowStyle Hidden
