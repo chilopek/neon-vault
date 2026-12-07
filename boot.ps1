@@ -19,19 +19,17 @@ $zip     = Join-Path $env:TEMP 'neonvault.zip'
 $index   = Join-Path $dest 'index.html'
 $lock    = Join-Path $env:TEMP 'neonvault.lock'
 
-function Test-Port([int]$port) {
-    $c = New-Object System.Net.Sockets.TcpClient
-    try { $c.Connect('127.0.0.1', $port); return $true }
-    catch { return $false }
-    finally { $c.Dispose() }
-}
-
-# Сайт уже запущен - открываем браузер и выходим.
-foreach ($p in 8765..8784) {
-    if (Test-Port $p) {
-        Start-Process "http://127.0.0.1:$p/"
-        return
-    }
+# Сайт уже запущен (порт 8765 занят) - открываем браузер и выходим.
+# Проверка через bind: это мгновенно, в отличие от connect к закрытым портам.
+$busy = $false
+try {
+    $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8765)
+    $probe.Start()
+    $probe.Stop()
+} catch { $busy = $true }
+if ($busy) {
+    Start-Process 'http://127.0.0.1:8765/'
+    return
 }
 
 # Защита от двойного запуска: плата вводит команду дважды
