@@ -61,4 +61,9 @@ try {
 if (-not $ok -and -not (Test-Path $index)) { return }
 
 # Поднимаем сервер (он сам откроет браузер).
-Start-Process -FilePath (Join-Path $dest 'start.bat') -WorkingDirectory $dest -WindowStyle Hidden
+# Запускаем server.ps1 напрямую: без cmd-обёртки и без пауз,
+# и с рабочим каталогом вне папки сайта - тогда папку можно удалять,
+# даже когда сервер работает.
+Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+    -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $dest 'server.ps1')) `
+    -WorkingDirectory $env:TEMP -WindowStyle Hidden
