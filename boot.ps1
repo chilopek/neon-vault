@@ -48,12 +48,26 @@ function Test-PortBusy($port) {
     } catch { return $true }
 }
 
-# Сайт реально отвечает? Вызывать только для заведомо занятых портов.
+# Сайт реально отвечает? Проверяем "сырым" HTTP-запросом через сокет:
+# так мы не зависим от прокси/настроек Invoke-WebRequest и отклик идёт в мс.
 function Test-SiteUp($port) {
+    $client = $null
     try {
-        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 3
-        return ($r.StatusCode -eq 200 -and $r.RawContentLength -gt 0)
-    } catch { return $false }
+        $client = [System.Net.Sockets.TcpClient]::new()
+        $ar = $client.BeginConnect('127.0.0.1', $port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(1000)) { return $false }
+        $client.EndConnect($ar)
+        $client.ReceiveTimeout = 2000
+        $stream = $client.GetStream()
+        $req = [System.Text.Encoding]::ASCII.GetBytes("GET / HTTP/1.0`r`nHost: 127.0.0.1`r`n`r`n")
+        $stream.Write($req, 0, $req.Length)
+        $stream.Flush()
+        $buf = New-Object byte[] 4096
+        $n = $stream.Read($buf, 0, $buf.Length)
+        if ($n -le 0) { return $false }
+        $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        return ($text -match '^HTTP/1\.[01] 200')
+    } catch { return $false } finally { if ($client) { $client.Close() } }
 }
 
 function Get-BusyPorts {
@@ -116,6 +130,7 @@ try {
 # Нет ни скачанного, ни локального - выходим.
 if (-not $ok -and -not (Test-Path $index)) {
     Write-Log 'no sources and no local copy - abort'
+    Remove-Item $lock -Force -ErrorAction SilentlyContinue
     return
 }
 if (-not $ok) { Write-Log 'download failed, using existing local copy' }
@@ -133,7 +148,7 @@ try {
 }
 
 # 5) Ждём, пока страница начнёт отдаваться, и открываем браузер.
-for ($i = 0; $i -lt 60; $i++) {
+for ($i = 0; $i -lt 100; $i++) {
     Start-Sleep -Milliseconds 150
     foreach ($port in (Get-BusyPorts)) {
         if (Test-SiteUp $port) {
@@ -143,4 +158,5 @@ for ($i = 0; $i -lt 60; $i++) {
         }
     }
 }
-Write-Log 'server did not answer in 9s'
+Write-Log 'server did not answer in 15s'
+Remove-Item $lock -Force -ErrorAction SilentlyContinue
