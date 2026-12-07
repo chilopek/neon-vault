@@ -5,11 +5,14 @@
 # Сама плата ничего не хранит и ничего не устанавливает.
 #
 # Что делает скрипт:
-#   1) не даёт запуститься дважды (плата делает две попытки ввода);
-#   2) если сайт уже работает - открывает браузер и выходит;
-#   3) если сервер висит, но страницу не отдаёт - гасит его;
-#   4) скачивает исходники с GitHub в Downloads\NEON-VAULT;
-#   5) поднимает локальный сервер, ждёт ответа и открывает страницу.
+#   1) если сайт уже работает - открывает браузер и выходит;
+#   2) если сервер висит, но страницу не отдаёт - гасит его;
+#   3) скачивает исходники с GitHub в Downloads\NEON-VAULT;
+#   4) поднимает локальный сервер, ждёт ответа и открывает страницу.
+#
+# Плата вводит команду дважды (вторая попытка идёт после смены раскладки).
+# Второй запуск не дублирует работу: он ждёт первый и упирается в мьютекс.
+# Никаких "мёртвых" пауз: мьютекс отпускается сразу по завершении.
 #
 # Ход работы пишется в %TEMP%\neonvault-boot.log.
 
@@ -20,22 +23,11 @@ $dest    = Join-Path $env:USERPROFILE 'Downloads\NEON-VAULT'
 $work    = Join-Path $env:TEMP 'neonvault_setup'
 $zip     = Join-Path $env:TEMP 'neonvault.zip'
 $index   = Join-Path $dest 'index.html'
-$lock    = Join-Path $env:TEMP 'neonvault.lock'
 $log     = Join-Path $env:TEMP 'neonvault-boot.log'
 
 function Write-Log($message) {
     try { Add-Content -Path $log -Value ('{0:HH:mm:ss}  {1}' -f (Get-Date), $message) -Encoding UTF8 } catch { }
 }
-
-# Защита от двойного запуска: плата вводит команду дважды
-# (вторая попытка идёт после смены раскладки). Повтор молча выходит.
-if (Test-Path $lock) {
-    $age = ((Get-Date) - (Get-Item $lock).LastWriteTime).TotalSeconds
-    if ($age -lt 90) { return }
-}
-Set-Content -Path $lock -Value (Get-Date -Format 'o') -Encoding ASCII
-
-Write-Log '--- start ---'
 
 # Порт занят? Проверка через bind: мгновенно (обращение к закрытому порту
 # на loopback идёт ~2 с из-за проверки прокси, bind - микросекунды).
@@ -87,76 +79,124 @@ function Get-PortPids($port) {
     return @($result | Where-Object { $_ -and $_ -ne $PID })
 }
 
-# 1) Если какой-то из занятых портов уже отдаёт сайт - просто открываем его.
-$busyPorts = Get-BusyPorts
-foreach ($port in $busyPorts) {
-    if (Test-SiteUp $port) {
-        Write-Log "site already running on $port"
-        Start-Process "http://127.0.0.1:$port/"
-        return
-    }
+function Find-SitePort {
+    foreach ($port in (Get-BusyPorts)) { if (Test-SiteUp $port) { return $port } }
+    return 0
 }
 
-# 2) Порт занят, но страница не открывается - это зависший сервер
-#    (например, его папку удалили). Гасим его и разворачиваем сайт заново.
-foreach ($port in $busyPorts) {
-    foreach ($procId in (Get-PortPids $port)) {
-        Write-Log "stale listener on $port (pid $procId) - killing"
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-    }
-}
-Start-Sleep -Milliseconds 500
-
-# 3) Скачиваем/обновляем исходники с GitHub.
-$ok = $false
-try {
-    Remove-Item $work, $zip -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Path $work -Force | Out-Null
-    Invoke-WebRequest -Uri $repoZip -OutFile $zip -UseBasicParsing -TimeoutSec 45
-    Expand-Archive -Path $zip -DestinationPath $work -Force
-    $found = Get-ChildItem $work -Recurse -Filter 'index.html' | Select-Object -First 1
-    if ($found) {
-        $src = $found.Directory.FullName
-        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
-        New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        Copy-Item (Join-Path $src '*') $dest -Recurse -Force
-        $ok = $true
-        Write-Log "sources downloaded to $dest"
-    }
-} catch {
-    Write-Log ('download failed: ' + $_.Exception.Message)
+# Открываем сайт и выводим браузер на передний план: иначе вкладка
+# открывается в уже запущенном Chrome "за" текущим окном и кажется,
+# что ничего не произошло.
+function Open-Site($url) {
+    Start-Process $url
+    Start-Sleep -Milliseconds 900
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($name in @('chrome','msedge','firefox','opera','brave','vivaldi','yandex','browser')) {
+            $proc = Get-Process $name -ErrorAction SilentlyContinue |
+                        Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            if ($proc) { [void]$shell.AppActivate($proc.Id); return }
+        }
+    } catch { }
 }
 
-# Нет ни скачанного, ни локального - выходим.
-if (-not $ok -and -not (Test-Path $index)) {
-    Write-Log 'no sources and no local copy - abort'
-    Remove-Item $lock -Force -ErrorAction SilentlyContinue
-    return
-}
-if (-not $ok) { Write-Log 'download failed, using existing local copy' }
+# --- Защита от двойного ввода платы ---------------------------------------
+# Мьютекс живёт ровно столько, сколько идёт разворачивание. Вторая попытка
+# ввода платы не дублирует работу, а ждёт, пока сайт поднимется.
+$mutex = New-Object System.Threading.Mutex($false, 'Local\NeonVaultSetup')
+$haveMutex = $false
+try { $haveMutex = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $haveMutex = $true }
 
-# 4) Поднимаем сервер. Запускаем server.ps1 напрямую: без cmd-обёртки
-#    и без пауз, рабочий каталог вне папки сайта - тогда папку можно
-#    удалять, даже когда сервер работает. Браузер сервер откроет сам.
-try {
-    Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $dest 'server.ps1'),'-NoBrowser') `
-        -WorkingDirectory $env:TEMP -WindowStyle Hidden
-} catch {
-    Write-Log ('server start failed: ' + $_.Exception.Message)
-    return
-}
-
-# 5) Ждём, пока страница начнёт отдаваться, и открываем браузер.
-for ($i = 0; $i -lt 100; $i++) {
-    Start-Sleep -Milliseconds 150
-    foreach ($port in (Get-BusyPorts)) {
-        if (Test-SiteUp $port) {
-            Write-Log "server up on $port"
-            Start-Process "http://127.0.0.1:$port/"
+if (-not $haveMutex) {
+    Write-Log '--- second attempt: setup already running, waiting ---'
+    for ($i = 0; $i -lt 160; $i++) {
+        Start-Sleep -Milliseconds 250
+        $port = Find-SitePort
+        if ($port) {
+            Write-Log "site up on $port (by first attempt)"
+            Open-Site "http://127.0.0.1:$port/"
+            $mutex.Dispose()
             return
         }
     }
+    Write-Log 'first attempt did not finish - taking over'
+    try { $haveMutex = $mutex.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $haveMutex = $true }
+    if (-not $haveMutex) { Write-Log 'still busy - abort'; $mutex.Dispose(); return }
 }
-Write-Log 'server did not answer in 15s'
-Remove-Item $lock -Force -ErrorAction SilentlyContinue
+
+try {
+    Write-Log '--- start ---'
+
+    # 1) Сайт уже работает - просто открываем его.
+    $port = Find-SitePort
+    if ($port) {
+        Write-Log "site already running on $port"
+        Open-Site "http://127.0.0.1:$port/"
+        return
+    }
+
+    # 2) Порт занят, но страница не отдаётся - это зависший сервер
+    #    (например, папку сайта удалили). Гасим и разворачиваем заново.
+    foreach ($busyPort in (Get-BusyPorts)) {
+        foreach ($procId in (Get-PortPids $busyPort)) {
+            Write-Log "stale listener on $busyPort (pid $procId) - killing"
+            Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Start-Sleep -Milliseconds 400
+
+    # 3) Скачиваем/обновляем исходники с GitHub.
+    $ok = $false
+    try {
+        Remove-Item $work, $zip -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        Invoke-WebRequest -Uri $repoZip -OutFile $zip -UseBasicParsing -TimeoutSec 45
+        Expand-Archive -Path $zip -DestinationPath $work -Force
+        $found = Get-ChildItem $work -Recurse -Filter 'index.html' | Select-Object -First 1
+        if ($found) {
+            $src = $found.Directory.FullName
+            if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+            Copy-Item (Join-Path $src '*') $dest -Recurse -Force
+            $ok = $true
+            Write-Log "sources downloaded to $dest"
+        }
+    } catch {
+        Write-Log ('download failed: ' + $_.Exception.Message)
+    }
+
+    # Нет ни скачанного, ни локального - выходим.
+    if (-not $ok -and -not (Test-Path $index)) {
+        Write-Log 'no sources and no local copy - abort'
+        return
+    }
+    if (-not $ok) { Write-Log 'download failed, using existing local copy' }
+
+    # 4) Поднимаем сервер. Запускаем server.ps1 напрямую: без cmd-обёртки
+    #    и без пауз, рабочий каталог вне папки сайта - тогда папку можно
+    #    удалять, даже когда сервер работает.
+    try {
+        Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+            -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $dest 'server.ps1'),'-NoBrowser') `
+            -WorkingDirectory $env:TEMP -WindowStyle Hidden
+    } catch {
+        Write-Log ('server start failed: ' + $_.Exception.Message)
+        return
+    }
+
+    # 5) Ждём, пока страница начнёт отдаваться, и открываем браузер.
+    for ($i = 0; $i -lt 100; $i++) {
+        Start-Sleep -Milliseconds 150
+        $port = Find-SitePort
+        if ($port) {
+            Write-Log "server up on $port"
+            Open-Site "http://127.0.0.1:$port/"
+            return
+        }
+    }
+    Write-Log 'server did not answer in 15s'
+}
+finally {
+    try { $mutex.ReleaseMutex() } catch { }
+    $mutex.Dispose()
+}
